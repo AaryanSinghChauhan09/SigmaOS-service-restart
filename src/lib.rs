@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! SigmaOS-service-restart: service restart component model.
 //!
 //! Real implementation: restarts, events, validation, deterministic storage.
