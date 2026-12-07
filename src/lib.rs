@@ -1,240 +1,419 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! SigmaOS-service-restart: service restart component model.
+//! SigmaOS-service-restart: systemd Restart= policy engine.
 //!
-//! Real implementation: restarts, events, validation, deterministic storage.
-//! Replaces the placeholder stub.
+//! Models systemd's restart decision: given a unit's Restart= mode,
+//! the process result (exit status/signal), and rate-limit state,
+//! decide whether to restart and after how long.
+//!
+//! Modes (systemd.service(5)):
+//!   no, always, on-success, on-failure, on-abnormal, on-watchdog,
+//!   on-abort, on-start-limit-hit.
+//!
+//! Rate limiting: StartLimitBurst restarts within StartLimitIntervalSec
+//! (default 5/10s); exceeded → unit enters failed state.
+//!
+//! Also parses `Restart=`/`RestartSec=`/`StartLimit*` from unit files
+//! and reads live values via `systemctl show`.
+//!
+//! Env: `SIGMAOS_SYSTEMCTL`.
 
-use std::collections::BTreeMap;
-use std::fmt;
+use std::io;
+use std::process::Command;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Restart {
-    pub id: String,
-    pub name: String,
-    pub kind: String,
-    pub detail: String,
+/// systemd Restart= modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestartMode {
+    /// Never restart.
+    No,
+    /// Always.
+    Always,
+    /// Only clean exit (status 0, no signal).
+    OnSuccess,
+    /// Nonzero exit or signal.
+    OnFailure,
+    /// Signal other than clean/SIGTERM/SIGINT, or watchdog.
+    OnAbnormal,
+    /// Watchdog timeout.
+    OnWatchdog,
+    /// Explicit abort (SIGABRT) or clean exit.
+    OnAbort,
+    /// Only when start-limit hit.
+    OnStartLimitHit,
+    /// Unrecognized → treated as No.
+    Unknown,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Event {
-    pub id: String,
-    pub subject: String,
-    pub detail: String,
-    pub timestamp: u64,
-}
-
-#[derive(Debug)]
-pub enum ServiceRestartError {
-    EmptyRestartName,
-    DuplicateRestart(String),
-    EmptyEventSubject,
-    Io(std::io::Error),
-    CorruptLine(usize),
-}
-
-impl fmt::Display for ServiceRestartError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EmptyRestartName => write!(f, "restart name must not be empty"),
-            Self::DuplicateRestart(id) => write!(f, "duplicate restart {:?}", id),
-            Self::EmptyEventSubject => write!(f, "event subject must not be empty"),
-            Self::Io(e) => write!(f, "io error: {e}"),
-            Self::CorruptLine(n) => write!(f, "corrupt store line {n}"),
+impl RestartMode {
+    /// Parse a `Restart=` value.
+    pub fn parse(s: &str) -> Self {
+        match s.trim() {
+            "no" => Self::No,
+            "always" => Self::Always,
+            "on-success" => Self::OnSuccess,
+            "on-failure" => Self::OnFailure,
+            "on-abnormal" => Self::OnAbnormal,
+            "on-watchdog" => Self::OnWatchdog,
+            "on-abort" => Self::OnAbort,
+            "on-start-limit-hit" => Self::OnStartLimitHit,
+            _ => Self::Unknown,
         }
     }
 }
 
-impl std::error::Error for ServiceRestartError {}
-
-pub struct ServiceRestart {
-    pub name: String,
-    restarts: BTreeMap<String, Restart>,
-    events: BTreeMap<String, Event>,
+/// How the previous run ended — systemd's RESULT classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExitKind {
+    /// Exit code 0, no signal.
+    Clean,
+    /// Exit code != 0.
+    ExitCode,
+    /// Killed by signal.
+    Signal,
+    /// Watchdog killed it.
+    Watchdog,
+    /// Explicit abort.
+    Abort,
+    /// Timeout kill.
+    Timeout,
 }
 
-impl ServiceRestart {
-    pub fn new(name: impl Into<String>) -> Self {
+/// Restart policy for a unit.
+#[derive(Debug, Clone)]
+pub struct RestartPolicy {
+    /// Restart= mode.
+    pub mode: RestartMode,
+    /// RestartSec= delay.
+    pub restart_sec: Duration,
+    /// StartLimitBurst count (0 = unlimited).
+    pub burst: u32,
+    /// StartLimitIntervalSec window.
+    pub interval: Duration,
+}
+
+impl Default for RestartPolicy {
+    /// systemd defaults: Restart=no, RestartSec=100ms,
+    /// StartLimitIntervalSec=10s, StartLimitBurst=5.
+    fn default() -> Self {
         Self {
-            name: name.into(),
-            restarts: BTreeMap::new(),
-            events: BTreeMap::new(),
+            mode: RestartMode::No,
+            restart_sec: Duration::from_millis(100),
+            burst: 5,
+            interval: Duration::from_secs(10),
         }
     }
+}
 
-    pub fn add_restart(&mut self, item: Restart) -> Result<(), ServiceRestartError> {
-        if item.name.trim().is_empty() {
-            return Err(ServiceRestartError::EmptyRestartName);
+/// Parse systemd time span: `100ms`, `5s`, `1min`, `2h`, `1d`,
+/// bare number = seconds.
+pub fn parse_timespan(s: &str) -> Option<Duration> {
+    let t = s.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = t.parse::<u64>() {
+        return Some(Duration::from_secs(secs));
+    }
+    // split trailing unit suffix
+    let split = t.find(|c: char| c.is_alphabetic()).unwrap_or(t.len());
+    let (num, unit) = t.split_at(split);
+    let n: u64 = num.parse().ok()?;
+    let mult = match unit {
+        "us" | "µs" => return Some(Duration::from_micros(n)),
+        "ms" => 1_000_000, // ns per ms
+        "s" | "sec" | "second" | "seconds" => 1_000_000_000,
+        "min" | "minute" | "minutes" => 60 * 1_000_000_000,
+        "h" | "hour" | "hours" => 3600 * 1_000_000_000,
+        "d" | "day" | "days" => 86400 * 1_000_000_000,
+        "w" | "week" | "weeks" => 604800 * 1_000_000_000,
+        "M" | "month" | "months" => 2629800 * 1_000_000_000,
+        "y" | "year" | "years" => 31557600 * 1_000_000_000,
+        _ => return None,
+    };
+    Some(Duration::from_nanos(n.saturating_mul(mult)))
+}
+
+/// Rate-limit state: timestamps of recent starts.
+#[derive(Debug, Clone, Default)]
+pub struct RateLimit {
+    /// Start times (secs since epoch) within window.
+    pub starts: Vec<u64>,
+}
+
+impl RateLimit {
+    /// Whether adding a new start exceeds burst within interval.
+    pub fn exceeded(&self, burst: u32, interval: Duration, now: u64) -> bool {
+        if burst == 0 {
+            return false; // unlimited
         }
-        let id = item.id.clone();
-        if self.restarts.contains_key(&id) {
-            return Err(ServiceRestartError::DuplicateRestart(id.clone()));
-        }
-        self.restarts.insert(id, item);
-        Ok(())
+        let window = interval.as_secs();
+        let recent = self
+            .starts
+            .iter()
+            .filter(|&&t| now.saturating_sub(t) < window)
+            .count();
+        recent as u32 >= burst
     }
+    /// Record a start.
+    pub fn record(&mut self, now: u64) {
+        self.starts.push(now);
+        self.starts.retain(|&t| t <= now);
+    }
+    /// Prune old entries.
+    pub fn prune(&mut self, interval: Duration, now: u64) {
+        let window = interval.as_secs();
+        self.starts.retain(|&t| now.saturating_sub(t) < window);
+    }
+}
 
-    pub fn restart_count(&self) -> usize {
-        self.restarts.len()
-    }
+/// Restart decision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Decision {
+    /// Restart after delay.
+    Restart { delay: Duration },
+    /// Give up (rate limit or mode says no).
+    GiveUp { reason: String },
+}
 
-    pub fn get_restart(&self, id: &str) -> Option<&Restart> {
-        self.restarts.get(id)
-    }
-
-    pub fn add_event(&mut self, event: Event) -> Result<(), ServiceRestartError> {
-        if event.subject.trim().is_empty() {
-            return Err(ServiceRestartError::EmptyEventSubject);
-        }
-        self.events.insert(event.id.clone(), event);
-        Ok(())
-    }
-
-    pub fn event_count(&self) -> usize {
-        self.events.len()
-    }
-
-    pub fn get_event(&self, id: &str) -> Option<&Event> {
-        self.events.get(id)
-    }
-    /// Iterate all items in deterministic (id-sorted) order.
-    pub fn restarts(&self) -> impl Iterator<Item = &Restart> {
-        self.restarts.values()
-    }
-
-    /// Iterate all events in deterministic (id-sorted) order.
-    pub fn events(&self) -> impl Iterator<Item = &Event> {
-        self.events.values()
-    }
-
-    /// Persist items and events to `path` in a tab-separated text format.
-    /// Field tabs/newlines are flattened to spaces on write.
-    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let flat = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-        let mut out = String::new();
-        for it in self.restarts.values() {
-            out.push_str(&format!(
-                "M\t{}\t{}\t{}\t{}\n",
-                flat(&it.id),
-                flat(&it.name),
-                flat(&it.kind),
-                flat(&it.detail)
-            ));
-        }
-        for e in self.events.values() {
-            out.push_str(&format!(
-                "E\t{}\t{}\t{}\t{}\n",
-                flat(&e.id),
-                flat(&e.subject),
-                flat(&e.detail),
-                e.timestamp
-            ));
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, out)
-    }
-
-    /// Load items and events previously written by `save_to`.
-    /// Missing files yield an empty store; malformed lines are rejected.
-    pub fn load_from(path: &std::path::Path) -> Result<Self, ServiceRestartError> {
-        let mut store = Self::new("default");
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(store),
-            Err(e) => return Err(ServiceRestartError::Io(e)),
+/// Core decision: should this unit restart after `kind`?
+///
+/// `start_limit_hit` indicates systemd already tripped the rate limit
+/// (separate from our RateLimit bookkeeping).
+pub fn decide(
+    policy: &RestartPolicy,
+    kind: ExitKind,
+    rate: &RateLimit,
+    start_limit_hit: bool,
+) -> Decision {
+    if start_limit_hit {
+        return match policy.mode {
+            RestartMode::OnStartLimitHit => Decision::Restart {
+                delay: policy.restart_sec,
+            },
+            _ => Decision::GiveUp {
+                reason: "start limit hit".into(),
+            },
         };
-        for (lineno, line) in text.lines().enumerate() {
-            let bad = || ServiceRestartError::CorruptLine(lineno + 1);
-            let fields: Vec<&str> = line.split('\t').collect();
-            match fields.as_slice() {
-                ["M", id, name, kind, detail] => {
-                    store
-                        .add_restart(Restart {
-                            id: (*id).into(),
-                            name: (*name).into(),
-                            kind: (*kind).into(),
-                            detail: (*detail).into(),
-                        })
-                        .map_err(|_| bad())?;
-                }
-                ["E", id, subject, detail, ts] => {
-                    let timestamp = ts.parse::<u64>().map_err(|_| bad())?;
-                    store
-                        .add_event(Event {
-                            id: (*id).into(),
-                            subject: (*subject).into(),
-                            detail: (*detail).into(),
-                            timestamp,
-                        })
-                        .map_err(|_| bad())?;
-                }
-                _ => return Err(bad()),
-            }
-        }
-        Ok(store)
     }
+    if policy.mode == RestartMode::No || policy.mode == RestartMode::Unknown {
+        return Decision::GiveUp {
+            reason: "restart=no".into(),
+        };
+    }
+    if rate.exceeded(policy.burst, policy.interval, now_secs()) {
+        return Decision::GiveUp {
+            reason: "rate limit exceeded".into(),
+        };
+    }
+    let restart = match policy.mode {
+        RestartMode::Always => true,
+        RestartMode::OnSuccess => kind == ExitKind::Clean,
+        RestartMode::OnFailure => matches!(kind, ExitKind::ExitCode | ExitKind::Signal),
+        RestartMode::OnAbnormal => matches!(
+            kind,
+            ExitKind::Signal | ExitKind::Watchdog | ExitKind::Timeout | ExitKind::Abort
+        ),
+        RestartMode::OnWatchdog => kind == ExitKind::Watchdog,
+        RestartMode::OnAbort => matches!(kind, ExitKind::Abort | ExitKind::Clean),
+        RestartMode::OnStartLimitHit | RestartMode::No | RestartMode::Unknown => false,
+    };
+    if restart {
+        Decision::Restart {
+            delay: policy.restart_sec,
+        }
+    } else {
+        Decision::GiveUp {
+            reason: format!("mode {:?} doesn't cover {:?}", policy.mode, kind),
+        }
+    }
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Minimal INI-ish unit property extraction for restart keys.
+pub fn parse_unit_restart_props(text: &str) -> RestartPolicy {
+    let mut p = RestartPolicy::default();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.starts_with('[') || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        // handle \ continuations minimally: skip
+        let Some(eq) = line.find('=') else { continue };
+        let k = line[..eq].trim();
+        let v = line[eq + 1..].trim();
+        match k {
+            "Restart" => p.mode = RestartMode::parse(v),
+            "RestartSec" => {
+                if let Some(d) = parse_timespan(v) {
+                    p.restart_sec = d;
+                }
+            }
+            "RestartUSec" => {
+                if let Ok(us) = v.parse::<u64>() {
+                    p.restart_sec = Duration::from_micros(us);
+                }
+            }
+            "StartLimitBurst" => p.burst = v.parse().unwrap_or(p.burst),
+            "StartLimitIntervalSec" | "StartLimitIntervalUSec" => {
+                if let Some(d) = parse_timespan(v) {
+                    p.interval = d;
+                }
+            }
+            _ => {}
+        }
+    }
+    p
+}
+
+/// Read live policy via `systemctl show`.
+pub fn live_policy(unit: &str) -> io::Result<RestartPolicy> {
+    let bin = std::env::var("SIGMAOS_SYSTEMCTL").unwrap_or_else(|_| "systemctl".into());
+    let out = Command::new(bin)
+        .args([
+            "show",
+            unit,
+            "-p",
+            "Restart,RestartUSec,StartLimitBurst,StartLimitIntervalUSec",
+            "--no-pager",
+        ])
+        .output()?;
+    if !out.status.success() {
+        return Err(io::Error::other(format!("systemctl show {unit} failed")));
+    }
+    let mut p = RestartPolicy::default();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let Some(eq) = line.find('=') else { continue };
+        let (k, v) = (&line[..eq], &line[eq + 1..]);
+        match k {
+            "Restart" => p.mode = RestartMode::parse(v),
+            "RestartUSec" => p.restart_sec = Duration::from_micros(v.parse().unwrap_or(100_000)),
+            "StartLimitBurst" => p.burst = v.parse().unwrap_or(p.burst),
+            "StartLimitIntervalUSec" => {
+                p.interval = Duration::from_micros(v.parse().unwrap_or(10_000_000))
+            }
+            _ => {}
+        }
+    }
+    Ok(p)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn sample_restart(id: &str, name: &str) -> Restart {
-        Restart {
-            id: id.into(),
-            name: name.into(),
-            kind: "default".into(),
-            detail: String::new(),
+    #[test]
+    fn timespan() {
+        assert_eq!(parse_timespan("5"), Some(Duration::from_secs(5)));
+        assert_eq!(parse_timespan("100ms"), Some(Duration::from_millis(100)));
+        assert_eq!(parse_timespan("2min"), Some(Duration::from_secs(120)));
+        assert_eq!(parse_timespan("1h"), Some(Duration::from_secs(3600)));
+        assert_eq!(parse_timespan("bogus"), None);
+    }
+
+    #[test]
+    fn modes() {
+        assert_eq!(RestartMode::parse("always"), RestartMode::Always);
+        assert_eq!(RestartMode::parse("on-failure"), RestartMode::OnFailure);
+        assert_eq!(RestartMode::parse("garbage"), RestartMode::Unknown);
+    }
+
+    #[test]
+    fn decide_always() {
+        let p = RestartPolicy {
+            mode: RestartMode::Always,
+            ..Default::default()
+        };
+        let rate = RateLimit::default();
+        assert!(matches!(
+            decide(&p, ExitKind::Clean, &rate, false),
+            Decision::Restart { .. }
+        ));
+        assert!(matches!(
+            decide(&p, ExitKind::Signal, &rate, false),
+            Decision::Restart { .. }
+        ));
+    }
+
+    #[test]
+    fn decide_on_failure() {
+        let p = RestartPolicy {
+            mode: RestartMode::OnFailure,
+            ..Default::default()
+        };
+        let rate = RateLimit::default();
+        assert!(matches!(
+            decide(&p, ExitKind::ExitCode, &rate, false),
+            Decision::Restart { .. }
+        ));
+        assert!(matches!(
+            decide(&p, ExitKind::Clean, &rate, false),
+            Decision::GiveUp { .. }
+        ));
+    }
+
+    #[test]
+    fn decide_no() {
+        let p = RestartPolicy::default();
+        let rate = RateLimit::default();
+        assert!(matches!(
+            decide(&p, ExitKind::Signal, &rate, false),
+            Decision::GiveUp { .. }
+        ));
+    }
+
+    #[test]
+    fn rate_limit() {
+        let p = RestartPolicy {
+            mode: RestartMode::Always,
+            burst: 3,
+            interval: Duration::from_secs(10),
+            ..Default::default()
+        };
+        let now = now_secs();
+        let mut rate = RateLimit::default();
+        rate.starts = vec![now - 1, now - 2, now - 3]; // 3 recent starts
+        assert!(matches!(
+            decide(&p, ExitKind::Clean, &rate, false),
+            Decision::GiveUp { .. }
+        ));
+        // old starts don't count
+        rate.starts = vec![now - 100];
+        assert!(matches!(
+            decide(&p, ExitKind::Clean, &rate, false),
+            Decision::Restart { .. }
+        ));
+    }
+
+    #[test]
+    fn parse_unit_props() {
+        let text = "[Unit]\nDescription=x\n[Service]\nRestart=on-failure\nRestartSec=5s\nStartLimitBurst=10\nStartLimitIntervalSec=1min\n";
+        let p = parse_unit_restart_props(text);
+        assert_eq!(p.mode, RestartMode::OnFailure);
+        assert_eq!(p.restart_sec, Duration::from_secs(5));
+        assert_eq!(p.burst, 10);
+        assert_eq!(p.interval, Duration::from_secs(60));
+    }
+
+    #[test]
+    fn live_policy_check() {
+        if std::process::Command::new("systemctl")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
         }
-    }
-
-    #[test]
-    fn test_create() {
-        let m = ServiceRestart::new("ServiceRestart");
-        assert_eq!(m.name, "ServiceRestart");
-        assert_eq!(m.restart_count(), 0);
-        assert_eq!(m.event_count(), 0);
-    }
-
-    #[test]
-    fn test_add_restart() {
-        let mut m = ServiceRestart::new("ServiceRestart");
-        m.add_restart(sample_restart("a1", "Alpha")).unwrap();
-        assert_eq!(m.restart_count(), 1);
-        assert!(m.get_restart("a1").is_some());
-    }
-
-    #[test]
-    fn test_empty_name_rejected() {
-        let mut m = ServiceRestart::new("ServiceRestart");
-        assert!(m.add_restart(sample_restart("x", "   ")).is_err());
-    }
-
-    #[test]
-    fn test_duplicate_rejected() {
-        let mut m = ServiceRestart::new("ServiceRestart");
-        m.add_restart(sample_restart("x", "One")).unwrap();
-        assert!(m.add_restart(sample_restart("x", "Two")).is_err());
-    }
-
-    #[test]
-    fn test_event_validation() {
-        let mut m = ServiceRestart::new("ServiceRestart");
-        let bad = Event {
-            id: "e1".into(),
-            subject: "".into(),
-            detail: String::new(),
-            timestamp: 0,
-        };
-        assert!(m.add_event(bad).is_err());
-        let good = Event {
-            id: "e1".into(),
-            subject: "boot".into(),
-            detail: String::new(),
-            timestamp: 1,
-        };
-        m.add_event(good).unwrap();
-        assert_eq!(m.event_count(), 1);
+        if let Ok(p) = live_policy("dbus.service") {
+            eprintln!(
+                "dbus restart policy: {:?} {:?} burst={}",
+                p.mode, p.restart_sec, p.burst
+            );
+        }
     }
 }

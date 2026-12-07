@@ -1,164 +1,124 @@
-//! SigmaOS-service-restart — CLI over the persistent restart store.
+//! SigmaOS-service-restart — systemd Restart= policy CLI.
 //!
 //! Commands:
-//!   restart add <id> <name> [kind] [detail]
-//!   restart list
-//!   event add <id> <subject> [detail] [timestamp]
-//!   event list
-//!   stats
+//!   policy <unit>          show restart policy (live via systemctl or file)
+//!   decide <mode> <exit>   simulate a decision (mode: always/on-failure/...;
+//!                          exit: clean/exit-code/signal/watchdog/abort/timeout)
+//!   parse <file>           parse restart props from a unit file
+//!   timespan <value>       parse a systemd time span
 //!
-//! Store location: `--store PATH`, `$SIGMAOS_SERVICE_RESTART_STORE`, else
-//! `$XDG_STATE_HOME/sigmaos/service-restart.db`.
+//! Env: SIGMAOS_SYSTEMCTL.
 
-use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use service_restart::{Event, Restart, ServiceRestart};
+use service_restart::{
+    decide, live_policy, parse_timespan, parse_unit_restart_props, Decision, ExitKind, RateLimit,
+    RestartMode, RestartPolicy,
+};
 
 fn fail(msg: impl std::fmt::Display) -> ExitCode {
     eprintln!("sigmaos-service-restart: {msg}");
-    ExitCode::FAILURE
+    ExitCode::from(1)
 }
 
-fn usage() -> ! {
-    eprintln!(
-        "usage: sigmaos-service-restart [--store PATH] <command>\n\
-         \n\
-         commands:\n\
-         \x20 restart add <id> <name> [kind] [detail]\n\
-         \x20 restart list\n\
-         \x20 event add <id> <subject> [detail] [timestamp]\n\
-         \x20 event list\n\
-         \x20 stats"
-    );
-    std::process::exit(2);
+fn usage() -> ExitCode {
+    eprintln!("usage: sigmaos-service-restart <policy|decide|parse|timespan> ...");
+    ExitCode::from(2)
 }
 
-fn store_path(args: &[String]) -> Result<(PathBuf, Vec<String>), ExitCode> {
-    let mut path = std::env::var("SIGMAOS_SERVICE_RESTART_STORE")
-        .map(PathBuf::from)
-        .ok()
-        .or_else(|| {
-            std::env::var("XDG_STATE_HOME")
-                .ok()
-                .map(|d| PathBuf::from(d).join("sigmaos/service-restart.db"))
-        })
-        .or_else(|| {
-            std::env::var("HOME")
-                .ok()
-                .map(|h| PathBuf::from(h).join(".local/state/sigmaos/service-restart.db"))
-        })
-        .unwrap_or_else(|| PathBuf::from("service-restart.db"));
-    let mut rest = Vec::new();
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        if a == "--store" {
-            match it.next() {
-                Some(p) => path = PathBuf::from(p),
-                None => return Err(fail("--store requires a path")),
-            }
-        } else {
-            rest.push(a.clone());
-        }
-    }
-    Ok((path, rest))
-}
-
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+fn exit_kind(s: &str) -> Option<ExitKind> {
+    Some(match s {
+        "clean" => ExitKind::Clean,
+        "exit-code" | "exitcode" | "failure" => ExitKind::ExitCode,
+        "signal" => ExitKind::Signal,
+        "watchdog" => ExitKind::Watchdog,
+        "abort" => ExitKind::Abort,
+        "timeout" => ExitKind::Timeout,
+        _ => return None,
+    })
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--help" || a == "-h") {
-        usage();
-    }
-    let (path, rest) = match store_path(&args) {
-        Ok(v) => v,
-        Err(code) => return code,
+    let Some(cmd) = args.first() else {
+        return usage();
     };
-    let mut store = match ServiceRestart::load_from(&path) {
-        Ok(s) => s,
-        Err(e) => return fail(format!("cannot load {}: {e}", path.display())),
-    };
-    let (cmd, rest) = match rest.split_first() {
-        Some((c, sub)) => (c.as_str(), sub),
-        None => usage(),
-    };
-
-    let mut dirty = false;
-    match cmd {
-        "restart" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, name) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(n)) => (i.clone(), n.clone()),
-                    _ => usage(),
-                };
-                let kind = rest.get(3).cloned().unwrap_or_else(|| "default".into());
-                let detail = rest.get(4).cloned().unwrap_or_default();
-                match store.add_restart(Restart {
-                    id,
-                    name,
-                    kind,
-                    detail,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
+    match cmd.as_str() {
+        "policy" => {
+            let Some(u) = args.get(1) else { return usage() };
+            // try live first, fall back to unit file search
+            match live_policy(u) {
+                Ok(p) => print_policy(&p),
+                Err(_) => {
+                    // search common unit dirs for the file
+                    let name = u.strip_suffix(".service").unwrap_or(u);
+                    for dir in [
+                        "/etc/systemd/system",
+                        "/run/systemd/system",
+                        "/usr/lib/systemd/system",
+                        "/lib/systemd/system",
+                    ] {
+                        for cand in [format!("{dir}/{u}"), format!("{dir}/{name}.service")] {
+                            if let Ok(text) = std::fs::read_to_string(&cand) {
+                                print_policy(&parse_unit_restart_props(&text));
+                                return ExitCode::SUCCESS;
+                            }
+                        }
+                    }
+                    return fail(format!("cannot find policy for {u}"));
                 }
             }
-            Some("list") => {
-                for it in store.restarts() {
-                    println!("{}\t{}\t{}\t{}", it.id, it.name, it.kind, it.detail);
+            ExitCode::SUCCESS
+        }
+        "decide" => {
+            let (Some(m), Some(e)) = (args.get(1), args.get(2)) else {
+                return usage();
+            };
+            let mode = RestartMode::parse(m);
+            let Some(kind) = exit_kind(e) else {
+                return fail(format!("unknown exit kind {e}"));
+            };
+            let p = RestartPolicy {
+                mode,
+                ..Default::default()
+            };
+            match decide(&p, kind, &RateLimit::default(), false) {
+                Decision::Restart { delay } => {
+                    println!("restart after {}ms", delay.as_millis());
+                    ExitCode::SUCCESS
+                }
+                Decision::GiveUp { reason } => {
+                    println!("give up: {reason}");
+                    ExitCode::from(1)
                 }
             }
-            _ => usage(),
-        },
-        "event" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, subject) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(s)) => (i.clone(), s.clone()),
-                    _ => usage(),
-                };
-                let detail = rest.get(3).cloned().unwrap_or_default();
-                let timestamp = match rest.get(4) {
-                    Some(t) => match t.parse::<u64>() {
-                        Ok(v) => v,
-                        Err(_) => return fail(format!("invalid timestamp: {t}")),
-                    },
-                    None => now(),
-                };
-                match store.add_event(Event {
-                    id,
-                    subject,
-                    detail,
-                    timestamp,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
+        }
+        "parse" => {
+            let Some(f) = args.get(1) else { return usage() };
+            match std::fs::read_to_string(f) {
+                Ok(text) => {
+                    print_policy(&parse_unit_restart_props(&text));
+                    ExitCode::SUCCESS
                 }
+                Err(e) => fail(e),
             }
-            Some("list") => {
-                for e in store.events() {
-                    println!("{}\t{}\t{}\t{}", e.id, e.subject, e.timestamp, e.detail);
+        }
+        "timespan" => {
+            let Some(v) = args.get(1) else { return usage() };
+            match parse_timespan(v) {
+                Some(d) => {
+                    println!("{}", d.as_secs_f64());
+                    ExitCode::SUCCESS
                 }
+                None => fail(format!("invalid timespan {v}")),
             }
-            _ => usage(),
-        },
-        "stats" => {
-            println!("restarts: {}", store.restart_count());
-            println!("events: {}", store.event_count());
         }
         _ => usage(),
     }
+}
 
-    if dirty {
-        if let Err(e) = store.save_to(&path) {
-            return fail(format!("cannot save {}: {e}", path.display()));
-        }
-    }
-    ExitCode::SUCCESS
+fn print_policy(p: &RestartPolicy) {
+    println!("mode: {:?}", p.mode);
+    println!("restart_sec: {}ms", p.restart_sec.as_millis());
+    println!("burst: {} per {}s", p.burst, p.interval.as_secs());
 }
