@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! SigmaOS-service-restart — systemd Restart= policy CLI.
 //!
 //! Commands:
