@@ -1,6 +1,6 @@
 ---
 name: sigmaos-service-restart-maintenance
-description: Maintain SigmaOS-service-restart (system): service restart
+description: "Maintain SigmaOS-service-restart (system): service restart"
 ---
 
 # SigmaOS-service-restart Maintenance & Parity Skill
