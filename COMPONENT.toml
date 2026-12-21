@@ -7,7 +7,7 @@ description = "service restart"
 upstream = []
 
 [contract]
-provides = ["component"]
+provides = ["sigmaos-service-restart"]
 depends_on = []
 
 [maturity]
