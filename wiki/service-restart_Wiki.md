@@ -4,7 +4,7 @@ service restart
 
 ## Component contract
 
-- **Provides:** component
+- **Provides:** `sigmaos-service-restart`
 - **Maturity:** Implemented
 - **Language:** rust
 
